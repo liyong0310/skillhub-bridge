@@ -1,0 +1,8 @@
+{
+  "skillhub_url": "http://your-skillhub-server:8090",
+  "username": "admin",
+  "password": "your-password-here",
+  "github_token": "",
+  "github_proxy": "",
+  "download_dir": ""
+}

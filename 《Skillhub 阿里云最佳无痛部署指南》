@@ -1,0 +1,109 @@
+# 🚀 Skillhub 阿里云专属私有化部署实战指南（避坑精编版）
+
+回首这趟部署之旅，我们就像在黑暗中拆解并重装一台精密的超跑引擎。从最初那一条看似简单的官方一键启动命令，到最终成功在阿里云这台 12核 服务器上看见令人心潮澎湃的 `200 OK` 界面，我们先后击破了镜像墙、端口占用、内存溢出（OOM）、底层代码 S3 死锁漏洞、云端防火墙隔离以及超管账户丢失等足足 **6个地狱级大坑**。
+
+以下是对这一系列漫长折腾的全面复盘总结，以及为您独家提炼的 **《Skillhub 阿里云最佳无痛部署指南》**。
+
+---
+
+## 🛑 第一部分：大复盘 —— 为什么官方的一键命令会失败？
+
+原始命令为：`curl -fsSL https://raw.githubusercontent.com/iflytek/skillhub/main/scripts/runtime.sh | sh -s -- up`
+
+这条命令在海外服务器上或许一气呵成，但在阿里云（国内节点）却遭遇了连锁反应式的全盘崩溃，核心原因总结如下：
+
+> [!WARNING]
+> 一键安装脚本不适用于存在严苛代理、网络限制以及多进程共存的特化服务器（如阿里云环境）。
+
+1. **第一关：GWFW 与 GCR 镜像阻断 (拉取失败)**
+   官方 `runtime.sh` 是个纯黑盒，内部硬编码去拉取位于 GitHub 的 `ghcr.io` 和 Docker Hub。在国内因为网络隔离，连发版代码包都因为 timeout 离线挂起而拉不下来。
+2. **第二关：默认 80 端口冲突 (容器启动失败)**
+   原始脚本强行将 web 控制台绑定到宿主机的 `80`。而您的服务器早就跑着一个基础 Nginx 服务且占用了 `80`。网关因为抢不到端口而当场阵亡。
+3. **第三关：Java 引擎内存雪崩与 ZGC 兼容问题 (内核闪退)**
+   Skillhub 后端是复杂的 Java 微服务。初始配置没有设定 Java 容器的上限且系统未开 Swap，同时 Java 自动触发的新版垃圾回收器（ZGC）与宿主机的部分特性不兼容，导致容器疯狂 OOM 并被底层 Linux 内核无情强制抹杀（OOMKilled）。
+4. **第四关：致命的 S3 对象存储连环死锁 (60秒无限重启)**
+   这是隐藏最深的代码级暗礁。官方发布的镜像含有一个极其严苛的 Amazon S3 初始化校验：只要找不到合法存储密钥，`S3StorageService.init` 就会爆发连环 `NullPointerException` 或直接 `Connection Refused`，随后主线程崩塌，导致服务器陷入“活60秒死一遍”的无限死循环。
+5. **第五关：云端 VPC 安全组围城 (被盾拦在外)**
+   我们在后端成功将口子切到 `8090` 从而解决端口争端，但阿里云宿主机外层还有一道硬件防火墙防护。因为一开始并未在云控制台主动放开这个特殊端口，所以外部所有请求悉数收到了可恨的 502 Bad Gateway 超时代理报错。
+6. **第六关：防呆保护反锁了创世超管 (无法登录系统)**
+   当我们删库重启时，由于绕开了原生脚本，丢失了 `BOOTSTRAP` 这个环境变量包。系统出于安全保护机制，自动锁死了初版超级管理员的建档程序，导致一直报“密码错误”。
+
+这就注定了：**应对阿里云这种高安全、严管控的网络环境，我们必须化被动为主动，手握全局配置方向盘才能取胜！**
+
+---
+
+## 🌟 第二部分：正确且优雅的阿里云纯净部署 SOP
+
+如果您需要在另一台全新的阿里云机器或国内节点服务器上再次安装，请直接遵循以下**“上帝视角”步骤**进行零缝隙部署：
+
+### 🛠️ 步骤 1：准备最洁净的环境与镜像源
+在终端配置国内大厂的顶级 Docker 镜像转存站，打破海外断供。
+```bash
+# 1. 注入华为云 / 阿里云底层加速通道
+mkdir -p /etc/docker
+cat > /etc/docker/daemon.json <<EOF
+{
+  "registry-mirrors": [
+    "https://havu4c9l.mirror.aliyuncs.com"
+  ]
+}
+EOF
+systemctl daemon-reload && systemctl restart docker
+
+# 2. 如果存在之前乱丢的脏东西，请执行断舍离大法
+docker system prune -a --volumes -f
+```
+
+### 📄 步骤 2：抽离核心编排文件 (取代黑盒脚本)
+采用最老牌但最稳健的方式找官方要一份基石配置：
+```bash
+mkdir -p /root/skillhub-final
+cd /root/skillhub-final
+wget https://raw.githubusercontent.com/iflytek/skillhub/main/docker/compose.release.yml
+```
+
+### ⚙️ 步骤 3：编写“抗灾防护级”专属环境变量集
+这一步是灵魂。在同一目录下创建一个强装甲级别的配置文件：
+```bash
+cat > .env <<EOF
+# --- 强制版本挂载 ---
+SKILLHUB_VERSION=latest
+
+# --- 规避端口重撞流血 ---
+WEB_PORT=8090
+
+# --- 绝杀 S3 内存崩塌 Bug ---
+# 强制让框架采用本地直存，暴力跳开外部探针
+SKILLHUB_STORAGE_PROVIDER=local
+SKILLHUB_STORAGE_S3_AUTO_CREATE_BUCKET=false
+
+# --- 保护 JVM (锁定它的资源消耗) ---
+JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=70.0"
+
+# --- 开锁：强迫系统注入我们的至尊超管账号 ---
+BOOTSTRAP_ADMIN_ENABLED=true
+BOOTSTRAP_ADMIN_USERNAME=admin
+BOOTSTRAP_ADMIN_EMAIL=admin@skillhub.local
+BOOTSTRAP_ADMIN_PASSWORD=ChangeMe!2026
+EOF
+```
+
+### 🚀 步骤 4：声明式架构一键起飞
+这行属于现代云原生玩家的黄金启动指令，彻底代替那个蹩脚的 sh 终端起步命令：
+```bash
+docker compose -p skillhub-runtime --env-file .env -f compose.release.yml up -d
+```
+
+### 🔓 步骤 5：打通最后一百米的阿里云特化保护壁
+一切就绪后，它已经被憋在了服务器这台主机硬件内部了，释放外联能力！
+1. 登录您的 **阿里云官网控制台**；
+2. 切入那台实例的安全边界管控（**安全组 Security Groups**）；
+3. 添加入站规则 `TCP 8090/8090` 和全网放行来源域 `0.0.0.0/0`。
+
+### 🎉 步骤 6：尽享劳动果实
+请打开您的浏览器前往公网接口看最后的作品：`http://机器公网的固定IP:8090`
+遇到第一个界面弹窗后，毫不犹豫地敲入超级管理员身份进入主控：
+*   **邮箱标识符**: `admin@skillhub.local`
+*   **初号机密码**: `ChangeMe!2026`
+
+只要跟着这套战术，不管这套代码以后怎么更新升级，您永远都可以稳如泰山地掌控全局网络主权！

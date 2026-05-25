@@ -1,0 +1,5 @@
+customtkinter>=5.2.2
+requests>=2.31.0
+PyYAML>=6.0.1
+Pillow>=10.0.0
+# paramiko (SSH 云端部署，Phase 4 再安装): pip install paramiko
